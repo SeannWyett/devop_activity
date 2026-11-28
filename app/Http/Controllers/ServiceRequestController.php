@@ -41,9 +41,7 @@ class ServiceRequestController extends Controller
     }
 
     public function store(Request $request): RedirectResponse
-    {   
-        abort(503, 'Request form disabled (lab fault v1.4.1-lab-fault)');
-        
+    {
         Gate::authorize('create', ServiceRequest::class);
 
         $validated = $request->validate([
