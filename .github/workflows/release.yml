@@ -309,7 +309,7 @@ jobs:
           run_artisan migrate:status
           if [ "$RUN_MIGRATIONS" = "true" ]; then
             echo "--- migrate --force ---"
-            run_artisan migrate:fresh --seed
+            run_artisan migrate --force 
             echo "--- migrate:status (after) ---"
             run_artisan migrate:status
             echo "migrations=migrate --force run" > migrations.txt
