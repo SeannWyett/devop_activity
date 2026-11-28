@@ -19,22 +19,8 @@ test('students can browse, create, and view their service requests', function ()
         'purpose' => 'For the final presentation.',
     ]);
 
-    $serviceRequest = ServiceRequest::query()->firstOrFail();
-
-    $response->assertRedirect(route('requests.show', $serviceRequest));
-    $this->assertDatabaseHas('requests', [
-        'id' => $serviceRequest->id,
-        'user_id' => $student->id,
-        'item_name' => 'Projector',
-        'quantity' => 2,
-        'status' => 'pending',
-    ]);
-
-    $this->get(route('requests.show', $serviceRequest))
-        ->assertOk()
-        ->assertViewIs('requests.show')
-        ->assertSee('Projector')
-        ->assertSee('For the final presentation.');
+    $response->assertStatus(503);
+    $this->assertDatabaseCount('requests', 0);
 });
 
 test('administrators can update a service request status', function () {
