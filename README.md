@@ -461,3 +461,215 @@ Create a pull request and request a review from your partner. Record the reposit
 ## 12. Conclusion
 
 Docker Compose provides a consistent way to run the Laravel Request System using separate web, application, and database services. The persistence tests showed that the recorded request remained available after application container replacement and a full Compose restart. The security inspection also confirmed that the app ran as `www-data`, the inspected MySQL ports were not published to the host, and the web service was bound to localhost. These checks provide evidence of the container setup and its tested behavior.
+
+# Lab 8 — Controlled Staging Release
+
+## 1. Overview
+
+This laboratory adds a controlled release path to the Laravel Request System. A release is built once as a versioned Docker image, approved by a reviewer, deployed to a staging service, verified with smoke tests, and rolled back by redeploying the previous version. Development stays as in Lab 4 (Docker Compose with MySQL, `http://127.0.0.1:8080`). Staging runs the same image on Render, with a Supabase (Postgres) database.
+
+The team created its own staging target, deployment workflow and audit script. The instructor confirmed this.
+
+## 2. Environments
+
+| Environment | Where it runs | Database | Used for |
+|---|---|---|---|
+| Development | Docker Compose on a local computer, `http://127.0.0.1:8080` | MySQL 8.4 (`db_data` volume) | Writing and trying code |
+| Test | GitHub Actions jobs | MySQL and Postgres service containers | Automated checks before a release |
+| Staging | Render web service DevOps-Staging https://devops-staging-7cut.onrender.com | Supabase Postgres project DevOps Lab Act - Staging | Production-like rehearsal of each release |
+| Production | Optional extension: a second Render service and Supabase project | Separate Supabase project | Promotes a version that already passed staging |
+
+The staging image is built from the `render` target of the `Dockerfile`: nginx and PHP-FPM run in one container under supervisord, because Render runs one container per web service. The Compose `web` and `app` targets from Lab 4 are unchanged.
+
+Development uses MySQL and staging uses Postgres. The CI test job therefore runs the test suite on both databases, so differences are caught before a release.
+
+## 3. Release pipeline
+
+The workflow is `.github/workflows/release.yml` (workflow name: **Release**). It is started manually (`workflow_dispatch`) with these inputs:
+
+| Input | Meaning |
+|---|---|
+| `version` | Version tag such as `v1.4.0` or `v1.4.1-lab-fault` (must start with `v`) |
+| `environment` | `staging` or `production` |
+| `mode` | `build` (test, build and push from the selected branch) or `redeploy` (reuse the image already pushed for that version; used for rollback and for promotion) |
+| `run_migrations` | Run `php artisan migrate --force` against the target database before deploying |
+
+Jobs, in order:
+
+1. **prepare**: validates the version and refuses a production build (production only promotes an existing version).
+2. **test**: `composer audit` and `php artisan test` on MySQL and on Postgres.
+3. **build**: builds the `render` image for `linux/amd64` and pushes it to GitHub Container Registry. A version that already exists is never overwritten.
+4. **resolve** (redeploy mode): finds the digest of an image that was already pushed.
+5. **deploy**: waits at the environment's approval gate, optionally runs migrations, calls the Render deploy hook with the exact image digest, then waits until `/health` reports the new version. It writes a release record (version, commit, digest, approver, timestamps) to the run summary and to an artifact.
+
+The deployed artifact is identified by its digest (`ghcr.io/<owner>/<repo>/app@sha256:...`), not by a mutable tag.
+
+### Approval gate
+
+The `staging` GitHub environment requires a reviewer other than the person who started the run. The deploy job stays in the **Waiting** state until the reviewer approves. Environment secrets (the Render deploy hook and optional database credentials) are only released after approval. Before approving, the reviewer checks the CI result, the artifact digest, the target environment and the migration plan.
+
+## 4. How to run a release
+
+1. Merge the changes to `main` (the workflow must exist on the default branch).
+2. GitHub, **Actions**, **Release**, **Run workflow**: branch `main`, version `v1.4.0`, environment `staging`, mode `build`.
+3. Wait for the tests and the build, then have the reviewer approve the deployment.
+4. Check `<staging URL>/health`: it must report the released version and commit.
+5. Run the smoke tests below.
+
+Check the version and write a timestamped log row:
+
+```powershell
+.\scripts\verify-release.ps1 -Url <staging URL> -ExpectedVersion v1.4.0
+```
+
+## 5. Migrations
+
+Render free web services have no shell, so migrations are run in one of two recorded ways:
+
+- the workflow, with `run_migrations` enabled (it prints `migrate:status`, runs `migrate --force`, and prints the status again), or
+- from a local computer, with a throwaway container from the exact approved image:
+
+```powershell
+.\scripts\artisan-remote.ps1 -Image ghcr.io/<owner>/<repo>/app@sha256:<digest> -EnvFile .env.staging -Command "migrate:status"
+.\scripts\artisan-remote.ps1 -Image ghcr.io/<owner>/<repo>/app@sha256:<digest> -EnvFile .env.staging -Command "migrate --force"
+```
+
+Do not use `migrate:fresh` or any command that drops tables on staging. Before a release that changes the schema, confirm a recovery point exists (see section 8).
+
+## 6. Staging configuration
+
+Staging settings are Render environment variables. The real values are never committed. `.env.staging.example` lists the names.
+
+| Setting | Requirement |
+|---|---|
+| `APP_ENV` / `APP_DEBUG` | `staging` / `false` |
+| `APP_KEY` | Generated once with `php artisan key:generate --show`, kept the same across releases, different from development and production |
+| `APP_URL` | The `https://` Render address |
+| `DB_CONNECTION` and `DB_*` | `pgsql`, Supabase session pooler host, a restricted role (`laravel_app.<project-ref>`), `DB_SSLMODE=require` |
+| `SESSION_DRIVER`, `LOG_CHANNEL` | `database`, `stderr` (the container filesystem is not persistent) |
+
+The container runs as `www-data` and serves Laravel's `public/` directory through nginx. `php artisan serve` is for local development only. The application trusts the Render proxy (`trustProxies`), and `/health` returns the running version, commit, environment and database status without exposing secrets.
+
+## 7. Smoke tests
+
+Fictional accounts and data only. The test request is labeled `STAGE-LIB-08` (item: HDMI adapter).
+
+| # | Test | Expected |
+|---|---|---|
+| 1 | Health and revision | `/health` returns status ok and the version matches the release record |
+| 2 | Student login | A test student signs in and reaches the request page |
+| 3 | Request creation | The student submits the STAGE-LIB-08 request, and it is saved and can be reopened |
+| 4 | Administrator status update | A test administrator updates the request status |
+| 5 | Student restriction | The student account cannot perform the administrator status change |
+
+**Rollback criteria:** if the request-creation smoke test (test 3, STAGE-LIB-08) fails after a deployment, the previous known-good version is redeployed immediately.
+
+## 8. Faulty release, rollback and recovery
+
+A deliberately faulty version (`v1.0.5-lab-fault`, built from a separate branch that disables the request form without changing the schema) was deployed to staging only, with the instructor's approval. The failing smoke test was recorded, and the known-good version was restored by running the same workflow in `redeploy` mode with the earlier version. The old image was reused by digest; nothing was rebuilt.
+
+**Why the records survive an artifact rollback.** The image contains code only. The data lives in the staging Supabase project, which a deployment never touches. Replacing the running image changes the code, not the tables or rows, so the `STAGE-LIB-08` record keeps the same ID. This holds because the faulty release made no schema change. A destructive schema change would not be undone by redeploying the old image.
+
+**What a database recovery would require** (separate from an artifact rollback):
+
+1. A backup from before the change (a Supabase backup if the plan includes one, otherwise a `pg_dump`).
+2. Stop writes so the restore is consistent.
+3. Restore the backup into the staging database.
+4. Check the schema matches the application version (`migrate:status`) and redeploy a compatible version.
+5. Verify the data and re-run the smoke tests.
+6. Record the recovery time and any data lost since the backup.
+
+# Lab 9 — Audit and Automate Secure Configuration
+
+## 1. Overview
+
+This laboratory audits the staging configuration with a script, shows that a configuration task is repeatable, and demonstrates detecting and correcting a deliberate configuration drift.
+
+- **Infrastructure as code** describes resources; **configuration as code** controls their settings.
+- The **declarative baseline** is `config-audit/baseline.example` (how it should be). The **imperative checks** are `config-audit/audit.sh`, `config-audit/probe.php` and `config-audit/run-audit.ps1` (go and look, then compare).
+- A task is **idempotent** if running it again leaves the same end state.
+- **Drift** is when the effective setting no longer matches the baseline.
+
+## 2. Baseline
+
+`config-audit/baseline.example` holds nonsecret values only:
+
+| Key | Value |
+|---|---|
+| `APP_ENV` / `APP_DEBUG` | `staging` / `false` |
+| `APP_URL_SCHEME` | `https` |
+| `DOCUMENT_ROOT` | `/var/www/html/public` |
+| `WRITABLE_PATHS` | `storage bootstrap/cache` (not world-writable) |
+| `SERVICE_USER` | `www-data` |
+| `DB_CONNECTION` / `DB_SSLMODE` | `pgsql` / `require` |
+| `DB_FORBIDDEN_USER_REGEX` | Privileged database accounts that must not be used at runtime (`root`, `postgres`, `supabase_admin`) |
+| `MIN_CERT_DAYS` | `7` |
+
+`baseline.production.example` differs only in `APP_ENV`.
+
+## 3. Running the audit
+
+Render free services have no shell, so the audit runs in a throwaway container started from the exact release image (a disposable clone). It reads the environment from a local, git-ignored `.env.staging` and never connects to a database.
+
+```powershell
+.\config-audit\run-audit.ps1 -Image ghcr.io/<owner>/<repo>/app@sha256:<digest> -EnvFile .env.staging -Url <staging URL>
+```
+
+Each check prints `<check_name> PASS`, `FAIL` or `UNVERIFIED`. The exit code is 1 if any check fails. Secrets are checked for presence only and their values are never printed.
+
+Checks include: effective debug setting, environment label, `https` application URL, `APP_KEY` present, configuration cache current, database driver, TLS to the database, restricted runtime database account, service user, writable paths, document root (application and nginx), no `.env` in the image, and (with `-Url`) the live health check, HTTPS redirect, certificate validity and absence of debug output.
+
+## 4. Controls inspected
+
+| Control | Expected | How observed |
+|---|---|---|
+| Debug mode | `APP_DEBUG=false`, no stack trace on error pages | `debug_off`, `live_no_debug_output` |
+| Document root | Laravel `public/` directory | `document_root`, `nginx_document_root` |
+| Writable paths | Writable by the service account, not world-writable | `writable_paths` |
+| Least privilege | Runs as `www-data`, not root | `service_user`, `image_user_nonroot` |
+| Database access | Restricted role, encrypted connection | `db_runtime_account`, `db_tls` |
+| Firewall and services | Only the web service is reachable | Not inspectable from the container (platform_patching_and_firewall UNVERIFIED). The live site answers over HTTPS and redirects HTTP to HTTPS (live_https_redirect PASS).  |
+| TLS | Valid certificate, not near expiry | `tls_certificate` devops-staging-7cut.onrender.com, valid, 81 days left, issuer Google Trust Services (CN=WE1) (tls_certificate PASS) |
+| Patch responsibilities | Named owner for renewal, firewall and patches | Certificate renewal: Render. Firewall and host patching: Render (web) and Supabase (database). Image, Laravel and Composer dependency patches, and secret rotation: our team, by rebuilding and releasing a new version |
+| Secret handling | No secrets in Git or in the image | `env_file_not_in_image`, `app_key_present` |
+
+**Unverified:** the exact grants of the database role (`database_access_scope`) and the platform firewall and patching are not visible from the application container. They are reported as UNVERIFIED with the reason: grants are not queried; needs a SQL session with admin rights (see Supabase SQL editor)
+
+## 5. Repeatable configuration task
+
+Task: set mode `750` on a scratch directory. Both runs happen in one container, so run 2 starts from the result of run 1.
+
+```powershell
+docker run --rm --entrypoint sh ghcr.io/<owner>/<repo>/app@sha256:<digest> -c 'mkdir -p /tmp/lab9-permissions-demo; for i in 1 2; do echo "run $i"; stat -c "%a %U %G" /tmp/lab9-permissions-demo; chmod 750 /tmp/lab9-permissions-demo; stat -c "%a %U %G" /tmp/lab9-permissions-demo; done'
+```
+
+Expected: after run 2 the mode and ownership equal the result of run 1, which shows the task is idempotent. 
+
+## 6. Drift demonstration
+
+Done only on a disposable clone (a throwaway container with its own environment file). The real staging service is never changed.
+
+```powershell
+Copy-Item .env.staging .env.drift          # then set APP_DEBUG=true in .env.drift
+.\config-audit\run-audit.ps1 -Image <image@sha256:...> -EnvFile .env.staging -CacheConfig   # baseline passes
+.\config-audit\run-audit.ps1 -Image <image@sha256:...> -EnvFile .env.drift   -CacheConfig   # debug_off FAIL
+# set APP_DEBUG=false again in .env.drift
+.\config-audit\run-audit.ps1 -Image <image@sha256:...> -EnvFile .env.drift   -CacheConfig   # debug_off PASS
+```
+
+`-CacheConfig` runs `php artisan config:cache` first, so the audit reads the refreshed effective configuration. 
+
+### `env()` and `config()`
+
+`env()` is called only inside `config/*.php`. Everywhere else the application uses `config('...')`. With a cached configuration, `env()` outside the config files returns `null`, and a changed environment value is ignored until `php artisan config:cache` runs again. The audit checks the effective value (`debug_off`) and whether a stale cache disagrees with the runtime environment (`config_cache_current`).
+
+## 7. Secret handling
+
+- **Provisioned:** generated by the team (`php artisan key:generate --show`, the Supabase role password) and entered into the Render environment, a local git-ignored `.env.staging`, and optional GitHub environment secrets.
+- **Restricted:** `.env.*` files are ignored by Git. GitHub environment secrets are released only after the reviewer approves. The application connects with a restricted database role.
+- **Rotated:** change the value in Render (and GitHub if used) and redeploy. Rotating `APP_KEY` logs users out and invalidates encrypted data.
+- **Revoked:** regenerate the Render deploy hook, delete the GitHub token used for the registry, and reset the database role password.
+- **Audited:** the audit reports presence only. GitHub records who approved each deployment, and Render lists every deploy.
+- **Access:** Mark Llorca - Reviewer, Seann Wyett - Driver
+
+Nothing secret is committed. Only the audit script, the nonsecret baseline and sanitized documentation are part of this lab's commit.
