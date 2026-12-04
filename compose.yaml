@@ -2,6 +2,7 @@ services:
     web:
         environment:
             APP_SERVICE_HOST: 'app'
+            PORT: '80'
         build:
             context: .
             dockerfile: Dockerfile
