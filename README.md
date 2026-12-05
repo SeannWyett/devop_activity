@@ -673,3 +673,180 @@ Copy-Item .env.staging .env.drift          # then set APP_DEBUG=true in .env.dri
 - **Access:** Mark Llorca - Reviewer, Seann Wyett - Driver
 
 Nothing secret is committed. Only the audit script, the nonsecret baseline and sanitized documentation are part of this lab's commit.
+
+# Lab 10 — Monitor Laravel and Respond to an Incident
+
+## 1. Overview
+
+This laboratory adds operational monitoring to the Laravel Request System and rehearses an incident response. It adds structured log events, a request identifier, liveness and readiness endpoints, a repeated health checker with an alert rule, an incident runbook, and a simulated database outage in the private local Docker Compose stack. Render and Supabase are not used in this lab; no shared service is changed.
+
+Fictional accounts and records only. Starting revision, Laravel version and local URL (`http://127.0.0.1:8080`): **TODO:** record the commit SHA from `git rev-parse HEAD`.
+
+## 2. Structured logging
+
+Each web request gets a request identifier from the `AssignRequestId` middleware (`app/Http/Middleware/AssignRequestId.php`). The identifier is added to every log line of that request with `Log::shareContext()` and returned in the `X-Request-ID` response header, so related events can be connected.
+
+Two events are written with Laravel's existing logging configuration, only after the operation succeeds:
+
+```php
+Log::info('request.created', ['record_id' => $serviceRequest->id, 'outcome' => 'success']);
+Log::info('request.status_updated', ['record_id' => $serviceRequest->id, 'new_status' => $serviceRequest->status, 'outcome' => 'success']);
+```
+
+Passwords, tokens, request descriptions and personal information are never logged. The timestamp is added by Laravel.
+
+View the log:
+
+```powershell
+docker compose exec app tail -n 30 storage/logs/laravel.log
+```
+
+(If `LOG_CHANNEL=stderr`, use `docker compose logs --tail 50 app`.)
+
+## 3. Health endpoints
+
+| Route | Purpose | Result |
+|---|---|---|
+| `/health/live` | Liveness: the web process runs. Does not use the database | Always HTTP 200 |
+| `/health/ready` | Readiness: the application can reach the database (`DB::select("SELECT 1")` in `try/catch`) | HTTP 200, or HTTP 503 with a generic `unavailable` status. No exception details or credentials are returned |
+
+Both routes skip the session middleware, so a database outage returns 503 instead of an error page. The local database connection has a 2 second timeout (`PDO::ATTR_TIMEOUT` in `config/database.php`). The Lab 8 `/health` route is unchanged.
+
+## 4. Service level indicator and objective
+
+| Item | Value |
+|---|---|
+| SLI (availability) | Share of readiness checks that return HTTP 200 within the timeout |
+| SLI (latency) | Share of successful checks answered in 500 ms or less |
+| SLO | At least 95 % of 20 checks succeed, and at least 95 % of successful checks take 500 ms or less |
+| Sampling interval / timeout | 5 seconds / 5 seconds |
+| Alert | 2 consecutive readiness failures: one message with time, service name, observed failure and responder. No repeats until a check succeeds (then one `RECOVERED` message) |
+
+See `docs/MONITORING_SLO.md` for the explanations of logs, metrics, traces, availability, error rate, latency and alert fatigue.
+
+## 5. Repeated health checker
+
+Run in Git Bash from the repository root:
+
+```bash
+bash monitor/check-readiness.sh http://127.0.0.1:8080/health/ready 20 5
+```
+
+It records, for each check, the timestamp, HTTP status, response time and any timeout or connection failure, writes a CSV copy to `monitor/results/` (not committed), and prints the availability SLI, the latency SLI and whether each SLO is met. `bash monitor/check-both.sh` shows liveness and readiness side by side.
+
+## 6. Incident response and outage simulation
+
+The runbook is `docs/INCIDENT_RUNBOOK.md` (detection, triage, communication, containment, evidence preservation, recovery, verification, with an owner for each step). It was written before the fault was introduced.
+
+The outage is created only in the private local stack:
+
+```bash
+bash scripts/lab10-db-outage.sh break      # saves .env.container, sets DB_PORT=3399, recreates app, php artisan config:clear
+bash monitor/check-both.sh                  # liveness 200, readiness 503
+bash monitor/check-readiness.sh http://127.0.0.1:8080/health/ready 8 5   # run the checker twice
+bash scripts/lab10-db-outage.sh restore    # original file restored byte for byte, app recreated, config:clear, waits for readiness 200
+```
+
+The original project configuration is never edited by hand: the script saves it first and restores it exactly. Actions and timestamps are appended to `monitor/results/incident-actions.log`.
+
+## 7. Post-recovery smoke tests
+
+| # | Test | Expected |
+|---|---|---|
+| 1 | Student login | A test student signs in |
+| 2 | Request creation | The student creates `MON-RECOVERY-10` and reopens it |
+| 3 | Administrator status update | A test administrator updates an allowed status |
+| 4 | Student restriction | The student cannot perform the administrator-only update |
+| 5 | Existing record | The original `MON-LAB-10` record remains available with the same ID |
+
+## 8. Blameless incident review
+
+`docs/INCIDENT_REVIEW.md` records the timeline, impact, verified cause, contributing factors, recovery result and corrective actions with owners. The corrective action is added to the project backlog (**TODO:** GitHub issue link).
+
+## 9. Files added for Lab 10
+
+| File | Purpose |
+|---|---|
+| `app/Http/Middleware/AssignRequestId.php`, `bootstrap/app.php` | Request identifier |
+| Request controller (create and status update) | Structured log events |
+| `routes/web.php` | `/health/live` and `/health/ready` |
+| `config/database.php` | 2 second database connection timeout |
+| `monitor/check-readiness.sh`, `monitor/check-both.sh` | Repeated checker, alert rule, liveness/readiness comparison |
+| `scripts/lab10-db-outage.sh` | Reversible local outage simulation |
+| `docs/MONITORING_SLO.md`, `docs/INCIDENT_RUNBOOK.md`, `docs/INCIDENT_REVIEW.md` | SLI/SLO, runbook, incident review |
+
+
+# Lab 11 — Back Up and Restore the Application Database
+
+## 1. Overview
+
+This laboratory creates a consistent backup of the local MySQL database, restores it into a separate database, measures the recovery against an RPO and an RTO, and rehearses the final release. The source database is never overwritten and the source application's connection is never changed. Fictional records only. Starting revision (verified Lab 10): **TODO:** commit SHA. Database engine: MySQL 8.4 in the Docker Compose `db` service.
+
+## 2. Backup, replication and high availability
+
+- **Backup:** a separate copy at a point in time that can be restored later. It protects against bad deletes and bad releases, at the cost of losing changes made after the copy.
+- **Replication:** changes are copied continuously to another server. It does not protect against a wrong delete, because the delete is copied too.
+- **High availability:** extra servers or failover to reduce downtime. It keeps the data available, including damaged data.
+
+The `db_data` volume is live data, not a backup (see the Lab 4 warning).
+
+## 3. Backup plan and recovery targets
+
+| Item | Plan |
+|---|---|
+| Scope | The application database (all tables). Uploaded files: none in this application |
+| Needed for recovery | The database dump, plus protected configuration: database settings and `APP_KEY` kept in a password manager, never in Git or the dump |
+| Method | `mysqldump --single-transaction --quick` (consistent for InnoDB). The live data directory is never copied |
+| Schedule / retention | **TODO:** state the proposal (for example daily, 7 daily and 4 weekly copies) |
+| Access | Stored outside the repository, owner-only permissions, checksum recorded |
+| Restore verification | Restore into a separate empty database; compare row counts and a known record; run the application checks |
+| RPO | 24 hours: acceptable data loss, measured in time |
+| RTO | 15 minutes: targeted time from the start of the restore to a verified working service |
+
+Details: `docs/BACKUP_PLAN.md`.
+
+## 4. Commands
+
+MySQL is not published to the host, so database commands run through the `db` container. Use Git Bash (PowerShell 5.1 corrupts `>` redirected output).
+
+```bash
+export DB_ROOT_PASSWORD='your-local-root-password'   # never write this in a file
+export SRC_DB=laravel_request_system
+
+bash scripts/lab11-db.sh counts              # row counts and the BACKUP-LAB-11 record (baseline)
+bash scripts/lab11-db.sh backup              # consistent dump outside the repo, size, SHA-256, backup record
+bash scripts/lab11-db.sh create-restore-db   # empty database lab11_restore (refuses the source name)
+bash scripts/lab11-db.sh restore             # load the dump, prints start and end times
+bash scripts/lab11-db.sh compare             # counts and record: MATCH or MISMATCH
+bash scripts/lab11-run-restored-app.sh start # separate copy of the app on http://127.0.0.1:8001 using lab11_restore
+```
+
+The equivalent handout commands are `mysqldump --single-transaction --quick -u <account> -p <source> > lab11_backup.sql` and `mysql -u <account> -p lab11_restore < lab11_backup.sql`; the scripts run them through `docker compose exec` and add the safety checks. The separate application copy uses the single-container `render` image from Lab 8 with the same environment as the running app (same `APP_KEY`) except `DB_DATABASE`, because the Compose `app` container has no web server of its own.
+
+## 5. Verification of the restored application
+
+| Check | Expected |
+|---|---|
+| Integrity | Table counts and the `BACKUP-LAB-11` record (ID, owner, status) equal the backup baseline |
+| Login and ownership | A test student signs in, opens their own request, and cannot open another student's |
+| Administrator access | A test administrator updates an allowed status; a student cannot |
+| Readiness | `/health/ready` returns 200 on the restored application, and a new fictional request can be created and reopened |
+
+The recovery timer stops only after these checks pass.
+
+## 6. Recovery measurements
+
+- Recovery interval = restore start to the last required check passing, compared with the 15 minute RTO.
+- Data-loss window = simulated incident time minus the backup completion time, compared with the 24 hour RPO. The incident time is simulated and recorded as such.
+
+## 7. Final release rehearsal and readiness checklist
+
+The candidate commit, `php artisan test` (on a separate test database), the build, migration status, dependencies, health and smoke tests on the restored application, and one bottleneck from measured local response times are recorded. The partner records a proceed or fix decision. `docs/OPERATIONAL_READINESS.md` marks each item PASS, FAIL or UNVERIFIED, lists unresolved risks with owners, and has the reviewer verify that the original database was preserved. SQL backups, `.env` files and keys are not committed.
+
+## 8. Files added for Lab 11
+
+| File | Purpose |
+|---|---|
+| `scripts/lab11-db.sh` | Counts, backup, restore database, restore, compare |
+| `scripts/lab11-run-restored-app.sh` | Separate application copy on port 8001 |
+| `docs/BACKUP_PLAN.md`, `docs/OPERATIONAL_READINESS.md` | Backup plan, recovery targets, readiness checklist |
