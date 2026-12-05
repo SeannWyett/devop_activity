@@ -7,6 +7,7 @@ use Illuminate\Contracts\View\View;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Log;
 
 class ServiceRequestController extends Controller
 {
@@ -62,6 +63,11 @@ class ServiceRequestController extends Controller
             'status' => 'pending',
         ]);
 
+        Log::info('request.created', [
+            'record_id' => $serviceRequest->id,
+            'outcome'   => 'success',
+        ]);
+
         return redirect()->route('requests.show', $serviceRequest)
             ->with('success', 'Service request created successfully.');
     }
@@ -76,6 +82,12 @@ class ServiceRequestController extends Controller
 
         $serviceRequest->update([
             'status' => $validated['status'],
+        ]);
+
+        Log::info('request.status_updated', [
+            'record_id'  => $serviceRequest->id,
+            'new_status' => $serviceRequest->status,
+            'outcome'    => 'success',
         ]);
 
         return redirect()->route('requests.show', $serviceRequest)

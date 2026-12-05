@@ -11,6 +11,8 @@ if [ -z "${APP_KEY:-}" ]; then
   echo "render-entrypoint: WARNING APP_KEY is not set; Laravel will fail on encrypted features" >&2
 fi
 
-envsubst '${PORT}' < /etc/nginx/nginx.conf.template > /tmp/nginx.conf
+envsubst '${PORT}' \
+    < /etc/nginx/conf.d/default.conf.template \
+    > /etc/nginx/conf.d/default.conf
 
 exec supervisord -c /etc/supervisor/render.conf
