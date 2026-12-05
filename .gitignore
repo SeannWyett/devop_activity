@@ -50,3 +50,9 @@ yarn-error.log
 .env.drift
 release/deploy-log.csv
 config-audit/results/
+*.sql
+*.sql.gz
+lab11-backups/
+.env.container.bak
+.env.*.bak
+monitor/results/

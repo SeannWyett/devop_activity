@@ -4,6 +4,7 @@ use App\Http\Controllers\ServiceRequestController;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\DB;
 
+
 Route::inertia('/', 'welcome')->name('home');
 
 Route::middleware(['auth'])->group(function () {
@@ -46,5 +47,21 @@ Route::get('/health', function () {
     \Illuminate\View\Middleware\ShareErrorsFromSession::class,
     \Illuminate\Foundation\Http\Middleware\PreventRequestForgery::class,
 ]);
+
+Route::get('/health/live', function () {
+    return response()->json(['status' => 'alive'], 200);
+})->withoutMiddleware('web');
+
+Route::get('/health/ready', function () {
+    try {
+        DB::select('SELECT 1');
+        return response()->json(['status' => 'ready'], 200);
+    } catch (\Throwable $e) {
+        // Optional: record that the check failed, without exception details.
+        // \Illuminate\Support\Facades\Log::warning('health.ready_failed', ['outcome' => 'database_unreachable']);
+        return response()->json(['status' => 'unavailable'], 503);
+    }
+})->withoutMiddleware('web');
+
 
 require __DIR__.'/settings.php';
